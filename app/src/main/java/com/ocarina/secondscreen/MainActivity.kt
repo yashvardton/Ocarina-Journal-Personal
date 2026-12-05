@@ -17,7 +17,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.*
+import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 
 class MainActivity : AppCompatActivity() {
@@ -30,7 +32,6 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Keep screen awake & enable full-screen immersive mode
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
 
@@ -73,16 +74,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun getLocalSubnets(): List<String> {
+        val subnets = mutableSetOf<String>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && addr.isSiteLocalAddress) {
+                        val parts = addr.hostAddress?.split(".")
+                        if (parts != null && parts.size == 4) {
+                            subnets.add("${parts[0]}.${parts[1]}.${parts[2]}.")
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        if (subnets.isEmpty()) subnets.add("172.16.0.")
+        return subnets.toList()
+    }
+
     private fun startAutoDiscovery() {
         val port = 8765
-        // Prioritise your usual hotspot IP (172.16.0.2), then scan nearby IPs
-        val candidates = listOf("172.16.0.2") + (3..20).map { "172.16.0.$it" }
 
         scope.launch {
             while (isActive) {
                 val foundIp = withContext(Dispatchers.IO) {
-                    candidates.firstOrNull { ip -> isPortOpen(ip, port, 300) }
+                    val subnets = getLocalSubnets()
+                    var result: String? = null
+                    for (prefix in subnets) {
+                        val deferreds = (1..254).map { lastOctet ->
+                            async {
+                                val ip = "$prefix$lastOctet"
+                                if (isPortOpen(ip, port, 300)) ip else null
+                            }
+                        }
+                        result = deferreds.awaitAll().firstOrNull { it != null }
+                        if (result != null) break
+                    }
+                    result
                 }
+
                 if (foundIp != null) {
                     webView.loadUrl("http://$foundIp:$port")
                     statusText.visibility = View.GONE
@@ -100,7 +135,7 @@ class MainActivity : AppCompatActivity() {
                 socket.connect(InetSocketAddress(ip, port), timeoutMs)
                 true
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
